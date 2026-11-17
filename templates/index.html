@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}smith console — sessions{% endblock %}
+{% block content %}
+<h1>Sessions</h1>
+{% if !daemon_reachable %}
+<p class="error">The smith serve daemon is unreachable. Is <code>smith serve</code> running, and is <code>--daemon-url</code>/<code>SMITH_DAEMON_URL</code> correct?</p>
+{% else if sessions.is_empty() %}
+<p>No hosted sessions. Start one with <code>smith run --serve …</code> or <code>smith attach</code>.</p>
+{% else %}
+<table>
+  <thead>
+    <tr><th>id</th><th>workspace</th><th>provider</th><th>model</th><th>busy</th><th>created</th></tr>
+  </thead>
+  <tbody>
+    {% for session in sessions %}
+    <tr>
+      <td><code>{{ session.id }}</code></td>
+      <td>{{ session.workspace }}</td>
+      <td>{{ session.provider }}</td>
+      <td>{{ session.model }}</td>
+      <td>{% if session.busy %}busy{% else %}idle{% endif %}</td>
+      <td>{{ session.created_ms }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}
