@@ -36,10 +36,33 @@ smith serve
 # The console (token via flag, env or the daemon's token file):
 smith-console --bind 127.0.0.1:9250 \
   --daemon-url 127.0.0.1:9240 \
-  --daemon-token <token>        # or: SMITH_DAEMON_TOKEN / SMITH_DAEMON_URL
+  --daemon-token <token> \
+  --operator-password <password>   # or: SMITH_DAEMON_TOKEN / SMITH_DAEMON_URL
+                                   #     SMITH_CONSOLE_PASSWORD
 ```
 
-Then open `http://127.0.0.1:9250`.
+Then open `http://127.0.0.1:9250` and sign in with the operator password.
+
+## Smoke test against a real daemon
+
+The unit tests run against a stub daemon; the one manual check is this
+walkthrough, which needs `smith serve` and (for the fleet page) a worker:
+
+1. `smith serve`, then start the console as above and sign in.
+2. Create a session from the dashboard (`New session` → a workspace path on
+   the daemon host); the sandbox start is the long part of the POST.
+3. Prompt it (`smith attach <id>`); the transcript should stream live in
+   the browser, deltas and tool calls included, with the dashboard row
+   flipping to *busy* within a poll.
+4. When a command needs approval, the modal opens in the browser — answer
+   it there (`smith attach` sees "approved elsewhere").
+5. Trigger an out-of-allowlist fetch and answer the egress-clearance
+   banner the same way.
+6. Reload the page mid-turn: the transcript replays from the journal
+   (`?since=`), no duplicates.
+7. On the fleet page, issue an enrolment token, enrol a worker, see it
+   appear; revoke it and watch its leases drop.
+8. `/metrics` should render the daemon's Prometheus text.
 
 ## Development
 
