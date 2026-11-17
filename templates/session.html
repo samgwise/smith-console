@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}smith console — session {{ id }}{% endblock %}
+{% block content %}
+<nav class="crumb"><a href="/">← sessions</a></nav>
+<h1>Session <code>{{ id }}</code></h1>
+<section id="session-status" class="status-bar">
+  {% match head %}
+  {% when Some with (h) %}
+  <span>{{ h.workspace }}</span>
+  <span>{{ h.provider }}/{{ h.model }}</span>
+  <span class="busy-label">{% if h.busy %}busy{% else %}idle{% endif %}</span>
+  <span>lease: {{ h.lease }}</span>
+  {% match h.worker %}
+  {% when Some with (w) %}<span>worker: {{ w }}</span>
+  {% when None %}
+  {% endmatch %}
+  {% when None %}
+  <span class="error">The daemon has no status for this session.</span>
+  {% endmatch %}
+</section>
+<form method="post" action="/sessions/{{ id }}/cancel" class="actions">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit" {% match head %}{% when Some with (h) %}{% if !h.busy %}disabled{% endif %}{% when None %}disabled{% endmatch %}>Cancel turn</button>
+</form>
+<div id="transcript" class="transcript" data-session="{{ id }}"></div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/transcript.js" defer></script>
+{% endblock %}

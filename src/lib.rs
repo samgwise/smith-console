@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use askama::Template;
-use axum::extract::{FromRef, FromRequestParts, State};
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::extract::{FromRef, FromRequestParts, Path, Query, State};
+use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::{Router, routing::get, routing::post};
 use serde::Deserialize;
@@ -59,10 +60,30 @@ pub fn router(daemon: Arc<daemon::DaemonClient>, operator_password: Arc<String>)
         .route("/login", get(login_page).post(login_submit))
         .route("/logout", post(logout))
         .route("/", get(index))
+        .route("/sessions/table", get(sessions_table))
+        .route("/sessions/create", post(create_session))
+        .route("/sessions/{id}", get(session_view))
+        .route("/sessions/{id}/events", get(session_events))
+        .route("/sessions/{id}/cancel", post(cancel_turn))
         .route("/static/console.css", get(console_css))
         .route("/static/htmx.min.js", get(htmx_js))
         .route("/static/alpine.min.js", get(alpine_js))
+        .route("/static/transcript.js", get(transcript_js))
         .with_state(state)
+}
+
+/// A CSRF check for mutating forms: a 403 rejection when the pair doesn't
+/// match (None = the request may proceed).
+fn csrf_guard(
+    sessions: &auth::SessionStore,
+    session: &OperatorSession,
+    csrf: &str,
+) -> Option<Response> {
+    if sessions.csrf_ok(&session.token, csrf) {
+        None
+    } else {
+        Some((StatusCode::FORBIDDEN, "bad csrf token").into_response())
+    }
 }
 
 async fn health() -> &'static str {
@@ -124,8 +145,8 @@ async fn logout(
     form: axum::Form<LogoutForm>,
 ) -> Response {
     // Logout is a mutation: CSRF-checked.
-    if !state.sessions.csrf_ok(&session.token, &form.csrf) {
-        return (StatusCode::FORBIDDEN, "bad csrf token").into_response();
+    if let Some(rejection) = csrf_guard(&state.sessions, &session, &form.csrf) {
+        return rejection;
     }
     state.sessions.remove(&session.token);
     (
@@ -139,25 +160,68 @@ async fn logout(
         .into_response()
 }
 
+/// One dashboard row: the summary plus the lease picture (which only the
+/// per-session status carries). A failed status lookup renders as "—".
+pub struct SessionRow {
+    pub id: String,
+    pub workspace: String,
+    pub provider: String,
+    pub model: String,
+    pub busy: bool,
+    pub lease: String,
+    pub created_ms: u64,
+}
+
+/// Fetch the sessions and enrich each with its lease label. Local sessions
+/// (no executor) have no lease; a worker session without a lease state is
+/// plain "worker".
+async fn collect_rows(daemon: &daemon::DaemonClient) -> (Vec<SessionRow>, bool) {
+    let summaries = match daemon.sessions().await {
+        Ok(summaries) => summaries,
+        Err(e) => {
+            tracing::warn!("daemon unreachable: {e:#}");
+            return (vec![], false);
+        }
+    };
+    let mut rows = Vec::with_capacity(summaries.len());
+    for summary in summaries {
+        let lease = match daemon.status(&summary.id).await {
+            Ok(status) => match (status.executor, status.lease_state) {
+                (None, _) => "local".to_string(),
+                (Some(_), Some(lease)) => lease,
+                (Some(_), None) => "worker".to_string(),
+            },
+            Err(e) => {
+                tracing::warn!("status lookup failed for {}: {e:#}", summary.id);
+                "—".to_string()
+            }
+        };
+        rows.push(SessionRow {
+            id: summary.id,
+            workspace: summary.workspace,
+            provider: summary.provider,
+            model: summary.model,
+            busy: summary.busy,
+            lease,
+            created_ms: summary.created_ms,
+        });
+    }
+    (rows, true)
+}
+
 /// The dashboard: the daemon's sessions, server-rendered.
 #[derive(Template)]
 #[template(path = "index.html")]
 pub struct IndexTemplate {
-    pub sessions: Vec<daemon::SessionSummary>,
+    pub rows: Vec<SessionRow>,
     pub daemon_reachable: bool,
     pub csrf: String,
 }
 
 async fn index(state: State<AppState>, session: OperatorSession) -> Response {
-    let (sessions, reachable) = match state.daemon.sessions().await {
-        Ok(sessions) => (sessions, true),
-        Err(e) => {
-            tracing::warn!("daemon unreachable: {e:#}");
-            (vec![], false)
-        }
-    };
+    let (rows, reachable) = collect_rows(&state.daemon).await;
     let template = IndexTemplate {
-        sessions,
+        rows,
         daemon_reachable: reachable,
         csrf: session.csrf.clone(),
     };
@@ -167,6 +231,182 @@ async fn index(state: State<AppState>, session: OperatorSession) -> Response {
             .unwrap_or_else(|e| format!("template error: {e}")),
     )
     .into_response()
+}
+
+/// The htmx-polled table fragment. The root div carries the polling
+/// attributes so each swap re-arms the next poll.
+#[derive(Template)]
+#[template(path = "sessions_table.html")]
+pub struct SessionsTableTemplate {
+    pub rows: Vec<SessionRow>,
+    pub daemon_reachable: bool,
+}
+
+async fn sessions_table(State(state): State<AppState>, _session: OperatorSession) -> Response {
+    let (rows, reachable) = collect_rows(&state.daemon).await;
+    Html(
+        SessionsTableTemplate {
+            rows,
+            daemon_reachable: reachable,
+        }
+        .render()
+        .unwrap_or_else(|e| format!("template error: {e}")),
+    )
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateForm {
+    csrf: String,
+    workspace: String,
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+async fn create_session(
+    State(state): State<AppState>,
+    session: OperatorSession,
+    form: axum::Form<CreateForm>,
+) -> Response {
+    // Creation is a mutation: CSRF-checked.
+    if let Some(rejection) = csrf_guard(&state.sessions, &session, &form.csrf) {
+        return rejection;
+    }
+    match state
+        .daemon
+        .create_session(
+            &form.workspace,
+            form.provider.as_deref(),
+            form.model.as_deref(),
+        )
+        .await
+    {
+        // The sandbox (and sidecar) start inside the daemon's create call —
+        // this can take a while; redirect once it's up.
+        Ok(id) => Redirect::to(&format!("/sessions/{id}")).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            format!("session creation failed: {e:#}"),
+        )
+            .into_response(),
+    }
+}
+
+/// The session view: the status header, the action bar and the transcript
+/// pane the browser-side renderer fills.
+#[derive(Template)]
+#[template(path = "session.html")]
+pub struct SessionTemplate {
+    pub id: String,
+    pub csrf: String,
+    pub head: Option<SessionHead>,
+}
+
+/// The pre-formatted header bits (askama shouldn't reach into Options).
+pub struct SessionHead {
+    pub workspace: String,
+    pub provider: String,
+    pub model: String,
+    pub busy: bool,
+    pub lease: String,
+    pub worker: Option<String>,
+}
+
+async fn session_view(
+    State(state): State<AppState>,
+    _session: OperatorSession,
+    Path(id): Path<String>,
+) -> Response {
+    let head = match state.daemon.status(&id).await {
+        Ok(status) => {
+            let lease = match (&status.executor, &status.lease_state) {
+                (None, _) => "local".to_string(),
+                (Some(_), Some(lease)) => lease.clone(),
+                (Some(_), None) => "worker".to_string(),
+            };
+            Some(SessionHead {
+                workspace: status.workspace,
+                provider: status.provider,
+                model: status.model,
+                busy: status.busy,
+                lease,
+                worker: status.worker,
+            })
+        }
+        Err(e) => {
+            tracing::warn!("status lookup failed for {id}: {e:#}");
+            None
+        }
+    };
+    let template = SessionTemplate {
+        id,
+        csrf: _session.csrf,
+        head,
+    };
+    Html(
+        template
+            .render()
+            .unwrap_or_else(|e| format!("template error: {e}")),
+    )
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    since: Option<u64>,
+}
+
+/// The SSE proxy: the daemon's event stream, bytes verbatim — envelopes,
+/// heartbeats and replay semantics intact. The browser authenticates with
+/// its session cookie; the daemon token never leaves the console.
+async fn session_events(
+    State(state): State<AppState>,
+    _session: OperatorSession,
+    Path(id): Path<String>,
+    Query(query): Query<EventsQuery>,
+) -> Response {
+    match state.daemon.session_events(&id, query.since).await {
+        Ok(upstream) => (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(upstream.bytes_stream()),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            format!("the daemon's event stream failed: {e:#}"),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CancelForm {
+    csrf: String,
+}
+
+async fn cancel_turn(
+    State(state): State<AppState>,
+    _session: OperatorSession,
+    Path(id): Path<String>,
+    form: axum::Form<CancelForm>,
+) -> Response {
+    // Cancel is a mutation: CSRF-checked.
+    if let Some(rejection) = csrf_guard(&state.sessions, &_session, &form.csrf) {
+        return rejection;
+    }
+    match state.daemon.cancel_turn(&id).await {
+        Ok(()) => Redirect::to(&format!("/sessions/{id}")).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, format!("cancel failed: {e:#}")).into_response(),
+    }
+}
+
+/// The transcript renderer (vanilla JS, no build step).
+async fn transcript_js() -> Response {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/javascript")],
+        include_str!("../static/transcript.js"),
+    )
+        .into_response()
 }
 
 /// The stylesheet, served inline (one file, no asset pipeline).

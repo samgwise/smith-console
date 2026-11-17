@@ -1,0 +1,109 @@
+//! A stub `smith serve`: the documented shapes from docs/SERVE_PROTOCOL.md,
+//! served from a table, plus a recorder so tests can assert exactly what the
+//! console sent. The stub IS the protocol contract for unit tests.
+
+use std::sync::{Arc, Mutex};
+
+/// Every stub hit, recorded as "METHOD path?query body" lines.
+pub type Recorder = Arc<Mutex<Vec<String>>>;
+
+pub fn recorder() -> Recorder {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
+/// The two SSE envelopes + one keep-alive the events stub serves, in order.
+pub const SSE_BODY: &str = concat!(
+    "data: {\"v\":1,\"seq\":1,\"event\":{\"type\":\"core\",\"core\":{\"type\":\"user_message\",\"text\":\"hello from the journal\"}}}\n",
+    "\n",
+    ": keep-alive\n",
+    "\n",
+    "data: {\"v\":1,\"seq\":2,\"event\":{\"type\":\"core\",\"core\":{\"type\":\"assistant_delta\",\"text\":\"hi\"}}}\n",
+    "\n",
+);
+
+pub async fn stub_daemon(recorded: Recorder) -> axum::Router {
+    use axum::http::StatusCode;
+    use axum::http::header::CONTENT_TYPE;
+    use axum::routing::{get, post};
+
+    let events_recorded = recorded.clone();
+    let create_recorded = recorded.clone();
+    let cancel_recorded = recorded.clone();
+
+    axum::Router::new()
+        .route(
+            "/v1/health",
+            get(|| async { axum::Json(serde_json::json!({"ok": true, "protocol": 1})) }),
+        )
+        .route(
+            "/v1/sessions",
+            get(|| async {
+                axum::Json(serde_json::json!([
+                    {
+                        "id": "73bd12a6f0c14d9a",
+                        "workspace_id": "abc123",
+                        "workspace": "demo",
+                        "provider": "ollama",
+                        "model": "qwen3.8:27b",
+                        "busy": false,
+                        "created_ms": 1_700_000_000_000u64
+                    }
+                ]))
+            })
+            .post(move |body: String| async move {
+                create_recorded
+                    .lock()
+                    .unwrap()
+                    .push(format!("POST /v1/sessions {body}"));
+                (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({"session_id": "new-session-1"})),
+                )
+            }),
+        )
+        .route(
+            "/v1/sessions/{id}/status",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "id": "73bd12a6f0c14d9a",
+                    "workspace_id": "abc123",
+                    "workspace": "demo",
+                    "provider": "ollama",
+                    "model": "qwen3.8:27b",
+                    "busy": true,
+                    "executor": "worker",
+                    "worker": "gpu-box",
+                    "lease_state": "granted"
+                }))
+            }),
+        )
+        .route(
+            "/v1/sessions/{id}/cancel",
+            post(
+                move |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    cancel_recorded
+                        .lock()
+                        .unwrap()
+                        .push(format!("POST /v1/sessions/{id}/cancel"));
+                    (
+                        StatusCode::ACCEPTED,
+                        axum::Json(serde_json::json!({"accepted": true})),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/v1/sessions/{id}/events",
+            get(
+                move |axum::extract::Path(id): axum::extract::Path<String>,
+                      raw: axum::extract::RawQuery| async move {
+                    let query = raw.0.unwrap_or_default();
+                    events_recorded
+                        .lock()
+                        .unwrap()
+                        .push(format!("GET /v1/sessions/{id}/events?{query}"));
+                    ([(CONTENT_TYPE, "text/event-stream")], SSE_BODY)
+                },
+            ),
+        )
+}

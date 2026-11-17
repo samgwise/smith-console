@@ -6,27 +6,17 @@
   <button type="submit">Sign out</button>
 </form>
 <h1>Sessions</h1>
-{% if !daemon_reachable %}
-<p class="error">The smith serve daemon is unreachable. Is <code>smith serve</code> running, and is <code>--daemon-url</code>/<code>SMITH_DAEMON_URL</code> correct?</p>
-{% else if sessions.is_empty() %}
-<p>No hosted sessions. Start one with <code>smith run --serve …</code> or <code>smith attach</code>.</p>
-{% else %}
-<table>
-  <thead>
-    <tr><th>id</th><th>workspace</th><th>provider</th><th>model</th><th>busy</th><th>created</th></tr>
-  </thead>
-  <tbody>
-    {% for session in sessions %}
-    <tr>
-      <td><code>{{ session.id }}</code></td>
-      <td>{{ session.workspace }}</td>
-      <td>{{ session.provider }}</td>
-      <td>{{ session.model }}</td>
-      <td>{% if session.busy %}busy{% else %}idle{% endif %}</td>
-      <td>{{ session.created_ms }}</td>
-    </tr>
-    {% endfor %}
-  </tbody>
-</table>
-{% endif %}
+<details class="create">
+  <summary>New session</summary>
+  <form method="post" action="/sessions/create">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Workspace path <input name="workspace" required placeholder="path on the daemon host"></label>
+    <label>Provider <input name="provider" placeholder="daemon default"></label>
+    <label>Model <input name="model" placeholder="daemon default"></label>
+    <button type="submit">Create</button>
+  </form>
+</details>
+<div id="sessions" hx-get="/sessions/table" hx-trigger="every 5s" hx-swap="outerHTML">
+{% include "sessions_table_body.html" %}
+</div>
 {% endblock %}
