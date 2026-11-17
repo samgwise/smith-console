@@ -111,6 +111,88 @@ code {
   color: var(--dim);
 }
 
+[x-cloak] {
+  display: none !important;
+}
+
+header .site {
+  display: flex;
+  gap: 0.9rem;
+}
+
+header .site a {
+  color: var(--dim);
+  text-decoration: none;
+}
+
+header .site a:hover {
+  color: var(--accent);
+}
+
+form.inline {
+  display: inline;
+}
+
+form.inline button {
+  background: transparent;
+  border: 1px solid var(--error);
+  color: var(--error);
+  padding: 0.15rem 0.6rem;
+  font-size: 12px;
+}
+
+.token-box {
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  padding: 0.4rem 0.6rem;
+}
+
+.repos {
+  list-style: none;
+  padding-left: 0;
+  display: flex;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+/* The approval modal and clearance banner */
+.modal {
+  position: fixed;
+  inset: auto 1rem 1rem auto;
+  max-width: 480px;
+  background: var(--panel);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  padding: 0.9rem 1.1rem;
+  box-shadow: 0 8px 30px rgb(0 0 0 / 45%);
+  z-index: 10;
+}
+
+.modal h2 {
+  margin: 0 0 0.4rem;
+  font-size: 14px;
+  color: var(--accent);
+}
+
+.modal .detail {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+.modal .choices {
+  display: flex;
+  gap: 0.6rem;
+  margin-top: 0.6rem;
+}
+
+.modal .choices .danger {
+  background: transparent;
+  border: 1px solid var(--error);
+  color: var(--error);
+}
+
 /* Session view */
 .crumb a {
   color: var(--dim);

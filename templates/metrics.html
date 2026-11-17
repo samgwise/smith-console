@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}smith console — metrics{% endblock %}
+{% block content %}
+<nav class="crumb"><a href="/">← sessions</a></nav>
+<h1>Metrics</h1>
+{% if !daemon_reachable %}
+<p class="error">The smith serve daemon is unreachable.</p>
+{% else if rows.is_empty() %}
+<p>No metrics exposed.</p>
+{% else %}
+<table>
+  <thead>
+    <tr><th>metric</th><th>labels</th><th>value</th></tr>
+  </thead>
+  <tbody>
+    {% for row in rows %}
+    <tr>
+      <td><code>{{ row.name }}</code></td>
+      <td class="created">{{ row.labels }}</td>
+      <td>{{ row.value }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

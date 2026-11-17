@@ -65,6 +65,13 @@ pub fn router(daemon: Arc<daemon::DaemonClient>, operator_password: Arc<String>)
         .route("/sessions/{id}", get(session_view))
         .route("/sessions/{id}/events", get(session_events))
         .route("/sessions/{id}/cancel", post(cancel_turn))
+        .route("/sessions/{id}/approvals", post(decide_approval))
+        .route("/sessions/{id}/clearance", post(decide_clearance))
+        .route("/fleet", get(fleet))
+        .route("/fleet/workers/issue", post(issue_worker_token))
+        .route("/fleet/workers/{name}/revoke", post(revoke_worker))
+        .route("/metrics", get(metrics_page))
+        .route("/static/actions.js", get(actions_js))
         .route("/static/console.css", get(console_css))
         .route("/static/htmx.min.js", get(htmx_js))
         .route("/static/alpine.min.js", get(alpine_js))
@@ -398,6 +405,241 @@ async fn cancel_turn(
         Ok(()) => Redirect::to(&format!("/sessions/{id}")).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, format!("cancel failed: {e:#}")).into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct ApprovalForm {
+    csrf: String,
+    decision: String,
+    call_id: Option<String>,
+}
+
+/// The approval decision (fetch from the modal): 202 when delivered.
+async fn decide_approval(
+    State(state): State<AppState>,
+    _session: OperatorSession,
+    Path(id): Path<String>,
+    form: axum::Form<ApprovalForm>,
+) -> Response {
+    // Approvals are mutations: CSRF-checked.
+    if let Some(rejection) = csrf_guard(&state.sessions, &_session, &form.csrf) {
+        return rejection;
+    }
+    match state
+        .daemon
+        .decide_approval(&id, &form.decision, form.call_id.as_deref())
+        .await
+    {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            format!("approval delivery failed: {e:#}"),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ClearanceForm {
+    csrf: String,
+    id: String,
+    decision: String,
+}
+
+/// The clearance decision (fetch from the banner): 202 when forwarded.
+async fn decide_clearance(
+    State(state): State<AppState>,
+    _session: OperatorSession,
+    Path(session_id): Path<String>,
+    form: axum::Form<ClearanceForm>,
+) -> Response {
+    // Clearance decisions are mutations: CSRF-checked.
+    if let Some(rejection) = csrf_guard(&state.sessions, &_session, &form.csrf) {
+        return rejection;
+    }
+    match state
+        .daemon
+        .decide_clearance(&session_id, &form.id, &form.decision)
+        .await
+    {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            format!("clearance delivery failed: {e:#}"),
+        )
+            .into_response(),
+    }
+}
+
+/// The fleet page: workers (with enrolment issue + revoke) and the forge's
+/// hosted repos.
+#[derive(Template)]
+#[template(path = "fleet.html")]
+pub struct FleetTemplate {
+    pub workers: Vec<daemon::WorkerSummary>,
+    pub repos: Vec<String>,
+    pub csrf: String,
+    pub daemon_reachable: bool,
+}
+
+async fn fleet(State(state): State<AppState>, session: OperatorSession) -> Response {
+    let (workers, repos, reachable) =
+        match tokio::join!(state.daemon.workers(), state.daemon.repos()) {
+            (Ok(workers), Ok(repos)) => (workers, repos, true),
+            (e, r) => {
+                // Either call failing means the daemon is unreachable or
+                // old; show what we have and flag it.
+                let (workers, repos) = (e.unwrap_or_default(), r.unwrap_or_default());
+                (workers, repos, false)
+            }
+        };
+    Html(
+        FleetTemplate {
+            workers,
+            repos,
+            csrf: session.csrf,
+            daemon_reachable: reachable,
+        }
+        .render()
+        .unwrap_or_else(|e| format!("template error: {e}")),
+    )
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct IssueForm {
+    csrf: String,
+    name: String,
+}
+
+/// Issue a one-time enrolment token; the reply is the fragment showing it
+/// (htmx swaps it into the page). Mutations are CSRF-checked.
+async fn issue_worker_token(
+    State(state): State<AppState>,
+    _session: OperatorSession,
+    form: axum::Form<IssueForm>,
+) -> Response {
+    if let Some(rejection) = csrf_guard(&state.sessions, &_session, &form.csrf) {
+        return rejection;
+    }
+    // Destructure: the handler moves fields out of the form below.
+    let axum::Form(form) = form;
+    match state.daemon.issue_enrolment(&form.name).await {
+        Ok(token) => Html(
+            IssuedTokenTemplate {
+                name: form.name,
+                token,
+            }
+            .render()
+            .unwrap_or_else(|e| format!("template error: {e}")),
+        )
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            format!("issuing the enrolment token failed: {e:#}"),
+        )
+            .into_response(),
+    }
+}
+
+/// The fragment htmx swaps in after an issue: the token, shown once.
+#[derive(Template)]
+#[template(path = "issued_token.html")]
+pub struct IssuedTokenTemplate {
+    pub name: String,
+    pub token: String,
+}
+
+#[derive(Deserialize)]
+struct RevokeForm {
+    csrf: String,
+}
+
+async fn revoke_worker(
+    State(state): State<AppState>,
+    _session: OperatorSession,
+    Path(name): Path<String>,
+    form: axum::Form<RevokeForm>,
+) -> Response {
+    // Revocation is a mutation: CSRF-checked (and confirm'd client-side).
+    if let Some(rejection) = csrf_guard(&state.sessions, &_session, &form.csrf) {
+        return rejection;
+    }
+    match state.daemon.revoke_worker(&name).await {
+        Ok(()) => Redirect::to("/fleet").into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            format!("revoking {name} failed: {e:#}"),
+        )
+            .into_response(),
+    }
+}
+
+/// One parsed line of the Prometheus text: `name{labels} value`.
+pub struct MetricRow {
+    pub name: String,
+    pub labels: String,
+    pub value: String,
+}
+
+/// Parse the Prometheus text format into rows. Comment (`#`) and empty
+/// lines are dropped; a trailing timestamp token is ignored.
+fn parse_metrics(text: &str) -> Vec<MetricRow> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim().starts_with('#'))
+        .filter_map(|line| {
+            // split_whitespace ignores leading/trailing whitespace itself.
+            let mut tokens = line.split_whitespace();
+            let head = tokens.next()?;
+            let value = tokens.next()?;
+            let _timestamp = tokens.next();
+            let (name, labels) = match head.find('{') {
+                Some(brace) if head.ends_with('}') => (&head[..brace], &head[brace..]),
+                _ => (head, ""),
+            };
+            Some(MetricRow {
+                name: name.to_string(),
+                labels: labels.to_string(),
+                value: value.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The metrics page: the daemon's Prometheus text, as a table.
+#[derive(Template)]
+#[template(path = "metrics.html")]
+pub struct MetricsTemplate {
+    pub rows: Vec<MetricRow>,
+    pub daemon_reachable: bool,
+}
+
+async fn metrics_page(State(state): State<AppState>, _session: OperatorSession) -> Response {
+    let (rows, reachable) = match state.daemon.metrics().await {
+        Ok(text) => (parse_metrics(&text), true),
+        Err(e) => {
+            tracing::warn!("daemon unreachable: {e:#}");
+            (vec![], false)
+        }
+    };
+    Html(
+        MetricsTemplate {
+            rows,
+            daemon_reachable: reachable,
+        }
+        .render()
+        .unwrap_or_else(|e| format!("template error: {e}")),
+    )
+    .into_response()
+}
+
+/// The modal/banner wiring for approvals and clearances (vanilla JS).
+async fn actions_js() -> Response {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/javascript")],
+        include_str!("../static/actions.js"),
+    )
+        .into_response()
 }
 
 /// The transcript renderer (vanilla JS, no build step).

@@ -23,7 +23,33 @@
   <button type="submit" {% match head %}{% when Some with (h) %}{% if !h.busy %}disabled{% endif %}{% when None %}disabled{% endmatch %}>Cancel turn</button>
 </form>
 <div id="transcript" class="transcript" data-session="{{ id }}"></div>
+<!-- The approval modal: opens on approval_requested, closes on
+     approval_decided (first decision wins). -->
+<div x-data="approvalModal()" data-session="{{ id }}" data-csrf="{{ csrf }}" @smith:approval.window="open($event.detail)" @smith:approval-decided.window="close()">
+  <div class="modal" x-show="pending" x-cloak>
+    <h2>Approval requested</h2>
+    <p class="detail" x-text="pending ? pending.detail : ''"></p>
+    <div class="choices">
+      <button @click="decide('allow_once')">Allow once</button>
+      <button @click="decide('allow_always')">Allow always</button>
+      <button class="danger" @click="decide('deny')">Deny</button>
+    </div>
+  </div>
+</div>
+<!-- The clearance banner: opens on clearance_requested. -->
+<div x-data="clearanceBanner()" data-session="{{ id }}" data-csrf="{{ csrf }}" @smith:clearance.window="open($event.detail)">
+  <div class="modal banner" x-show="pending" x-cloak>
+    <h2>Egress clearance requested</h2>
+    <p class="detail">host: <span x-text="pending ? pending.host : ''"></span></p>
+    <div class="choices">
+      <button @click="decide('allow')">Allow</button>
+      <button @click="decide('always')">Always allow</button>
+      <button class="danger" @click="decide('deny')">Deny</button>
+    </div>
+  </div>
+</div>
 {% endblock %}
 {% block scripts %}
+<script src="/static/actions.js" defer></script>
 <script src="/static/transcript.js" defer></script>
 {% endblock %}

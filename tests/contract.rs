@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{SSE_BODY, recorder, stub_daemon};
+use common::{METRICS_BODY, SSE_BODY, recorder, stub_daemon};
 use smith_console::daemon::DaemonClient;
 use std::sync::Arc;
 
@@ -149,4 +149,108 @@ async fn events_stream_bytes_arrive_verbatim_in_order() {
         recorded.iter().any(|line| line.contains("/events?since=7")),
         "{recorded:?}"
     );
+}
+
+#[tokio::test]
+async fn workers_parse_capability_and_load() {
+    let (client, _recorded) = with_stub().await;
+    let workers = client.workers().await.expect("workers round-trip");
+    assert_eq!(workers.len(), 1);
+    let worker = &workers[0];
+    assert_eq!(worker.name, "gpu-box");
+    assert_eq!(worker.status, "active");
+    assert_eq!(worker.capability.os, "linux");
+    assert_eq!(worker.capability.toolchains.len(), 2);
+    assert_eq!(worker.load.leases, 1);
+    assert_eq!(worker.load.cpu_percent, 40);
+}
+
+#[tokio::test]
+async fn issue_enrolment_sends_the_name_and_parses_the_token() {
+    let (client, recorded) = with_stub().await;
+    let token = client
+        .issue_enrolment("gpu-box-2")
+        .await
+        .expect("issue round-trips");
+    assert_eq!(token, "enrol-abc123");
+    let recorded = recorded.lock().unwrap();
+    let hit = recorded
+        .iter()
+        .find(|line| line.starts_with("POST /v1/workers "))
+        .expect("the issue reached the daemon");
+    let json: serde_json::Value =
+        serde_json::from_str(hit.trim_start_matches("POST /v1/workers ")).unwrap();
+    assert_eq!(json["name"], "gpu-box-2");
+}
+
+#[tokio::test]
+async fn revoke_worker_uses_the_delete_route() {
+    let (client, recorded) = with_stub().await;
+    client.revoke_worker("gpu-box").await.unwrap();
+    let recorded = recorded.lock().unwrap();
+    assert!(
+        recorded
+            .iter()
+            .any(|line| line == "DELETE /v1/workers/gpu-box"),
+        "{recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn repos_and_metrics_round_trip() {
+    let (client, _recorded) = with_stub().await;
+    let repos = client.repos().await.expect("repos round-trip");
+    assert_eq!(repos, vec!["demo".to_string(), "second-repo".to_string()]);
+
+    let metrics = client.metrics().await.expect("metrics round-trip");
+    assert_eq!(metrics, METRICS_BODY);
+}
+
+#[tokio::test]
+async fn approvals_carry_the_decision_and_call_id() {
+    let (client, recorded) = with_stub().await;
+    client
+        .decide_approval("73bd12a6f0c14d9a", "allow_once", Some("call-9"))
+        .await
+        .unwrap();
+    {
+        let recorded = recorded.lock().unwrap();
+        let hit = recorded
+            .iter()
+            .find(|line| line.contains("/approvals "))
+            .expect("the approval reached the daemon");
+        let json: serde_json::Value = serde_json::from_str(hit.split(" ").last().unwrap()).unwrap();
+        assert_eq!(json["decision"], "allow_once");
+        assert_eq!(json["call_id"], "call-9");
+    }
+    // An absent call_id is omitted, not empty.
+    client
+        .decide_approval("73bd12a6f0c14d9a", "deny", None)
+        .await
+        .unwrap();
+    let recorded = recorded.lock().unwrap();
+    let hits: Vec<&String> = recorded
+        .iter()
+        .filter(|line| line.contains("/approvals "))
+        .collect();
+    let json: serde_json::Value = serde_json::from_str(hits[1].split(" ").last().unwrap()).unwrap();
+    assert_eq!(json["decision"], "deny");
+    assert!(json.get("call_id").is_none(), "{json}");
+}
+
+#[tokio::test]
+async fn clearance_carries_the_request_id_and_decision() {
+    let (client, recorded) = with_stub().await;
+    client
+        .decide_clearance("73bd12a6f0c14d9a", "clr-2", "always")
+        .await
+        .unwrap();
+    let recorded = recorded.lock().unwrap();
+    let hit = recorded
+        .iter()
+        .find(|line| line.contains("/clearance "))
+        .expect("the clearance reached the daemon");
+    let json: serde_json::Value = serde_json::from_str(hit.split(" ").last().unwrap()).unwrap();
+    assert_eq!(json["id"], "clr-2");
+    assert_eq!(json["decision"], "always");
 }

@@ -83,12 +83,17 @@
       }
       case "approval_requested":
         endLive();
-        // Batch 4 replaces this banner with the decision modal.
         pane.appendChild(el(
           "div",
           "approval",
           "⏸ approval requested: " + coreEvent.detail + " (call " + coreEvent.call_id + ")"
         ));
+        // The modal lives outside the pane; it decides.
+        window.dispatchEvent(
+          new CustomEvent("smith:approval", {
+            detail: { call_id: coreEvent.call_id, detail: coreEvent.detail },
+          })
+        );
         break;
       case "usage":
         pane.appendChild(el("div", "notice", "usage: " + JSON.stringify(coreEvent.usage)));
@@ -150,10 +155,18 @@
           "🌐 clearance requested: " + event.clearance_requested.id + " → " +
             event.clearance_requested.host
         ));
+        window.dispatchEvent(
+          new CustomEvent("smith:clearance", {
+            detail: {
+              id: event.clearance_requested.id,
+              host: event.clearance_requested.host,
+            },
+          })
+        );
         break;
       case "approval_decided":
-        // Close the banner; batch 4 closes the modal.
         pane.appendChild(el("div", "notice", "approval decided: " + event.approval_decided.decision));
+        window.dispatchEvent(new CustomEvent("smith:approval-decided"));
         break;
       case "exec_output": {
         var out = event.exec_output || {};

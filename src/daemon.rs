@@ -41,6 +41,41 @@ pub struct SessionStatus {
     pub lease_state: Option<String>,
 }
 
+/// A worker's capability heartbeat (`smith-protocol`'s `Capability`).
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct Capability {
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub toolchains: Vec<String>,
+    #[serde(default)]
+    pub cpus: u32,
+    #[serde(default)]
+    pub mem_mb: u64,
+    #[serde(default)]
+    pub os: String,
+}
+
+/// A worker's load heartbeat (`smith-protocol`'s `Load`).
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct Load {
+    #[serde(default)]
+    pub leases: u32,
+    #[serde(default)]
+    pub cpu_percent: u32,
+}
+
+/// One row of `GET /v1/workers` (the documented `WorkerSummary` shape).
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct WorkerSummary {
+    pub name: String,
+    pub id: String,
+    pub status: String,
+    pub capability: Capability,
+    pub load: Load,
+    pub last_seen_ms: u64,
+}
+
 impl DaemonClient {
     pub fn new(target: &str, token: &str) -> Self {
         let base_url = normalise_target(target);
@@ -178,6 +213,137 @@ impl DaemonClient {
         let status = response.status();
         anyhow::ensure!(status.is_success(), "daemon events returned {status}");
         Ok(response)
+    }
+
+    /// `POST /v1/sessions/:id/approvals` — deliver an approval decision
+    /// (`allow_once`|`allow_always`|`deny`). The `call_id` correlates with
+    /// the client that asked and is echoed in `approval_decided`.
+    pub async fn decide_approval(
+        &self,
+        session_id: &str,
+        decision: &str,
+        call_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        // An empty call_id is omitted (timeout-denies echo ""; the console
+        // never sends one).
+        let mut body = serde_json::Map::new();
+        body.insert("decision".into(), serde_json::Value::from(decision));
+        if let Some(call_id) = call_id.filter(|c| !c.is_empty()) {
+            body.insert("call_id".into(), serde_json::Value::from(call_id));
+        }
+        let response = self
+            .post(&format!("/v1/sessions/{session_id}/approvals"))
+            .json(&serde_json::Value::Object(body))
+            .send()
+            .await
+            .context("daemon unreachable")?;
+        let status = response.status();
+        anyhow::ensure!(status.is_success(), "daemon approvals returned {status}");
+        Ok(())
+    }
+
+    /// `POST /v1/sessions/:id/clearance` — an egress clearance decision,
+    /// forwarded by the daemon to the sidecar's control API.
+    pub async fn decide_clearance(
+        &self,
+        session_id: &str,
+        clearance_id: &str,
+        decision: &str,
+    ) -> anyhow::Result<()> {
+        let body = serde_json::json!({ "id": clearance_id, "decision": decision });
+        let response = self
+            .post(&format!("/v1/sessions/{session_id}/clearance"))
+            .json(&body)
+            .send()
+            .await
+            .context("daemon unreachable")?;
+        let status = response.status();
+        anyhow::ensure!(status.is_success(), "daemon clearance returned {status}");
+        Ok(())
+    }
+
+    /// `GET /v1/workers` — the fleet registry's rows.
+    pub async fn workers(&self) -> anyhow::Result<Vec<WorkerSummary>> {
+        let response = self
+            .get("/v1/workers")
+            .send()
+            .await
+            .context("daemon unreachable")?;
+        let status = response.status();
+        let body = response.text().await?;
+        anyhow::ensure!(
+            status.is_success(),
+            "daemon workers returned {status}: {}",
+            body
+        );
+        serde_json::from_str(&body).context("malformed workers reply")
+    }
+
+    /// `POST /v1/workers {name}` — mint a one-time enrolment token.
+    pub async fn issue_enrolment(&self, name: &str) -> anyhow::Result<String> {
+        let response = self
+            .post("/v1/workers")
+            .json(&serde_json::json!({ "name": name }))
+            .send()
+            .await
+            .context("daemon unreachable")?;
+        let status = response.status();
+        let body = response.text().await?;
+        anyhow::ensure!(
+            status.is_success(),
+            "daemon worker issue returned {status}: {body}"
+        );
+        let reply: serde_json::Value =
+            serde_json::from_str(&body).context("malformed worker-issue reply")?;
+        reply
+            .get("enrolment_token")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .context("worker-issue reply has no enrolment_token")
+    }
+
+    /// `DELETE /v1/workers/:name` — revoke a worker (its leases are lost).
+    pub async fn revoke_worker(&self, name: &str) -> anyhow::Result<()> {
+        let response = self
+            .client
+            .delete(format!("{}/v1/workers/{name}", self.base_url))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .context("daemon unreachable")?;
+        let status = response.status();
+        anyhow::ensure!(status.is_success(), "daemon revoke returned {status}");
+        Ok(())
+    }
+
+    /// `GET /v1/repos` — the forge's hosted repo names.
+    pub async fn repos(&self) -> anyhow::Result<Vec<String>> {
+        let response = self
+            .get("/v1/repos")
+            .send()
+            .await
+            .context("daemon unreachable")?;
+        let status = response.status();
+        let body = response.text().await?;
+        anyhow::ensure!(
+            status.is_success(),
+            "daemon repos returned {status}: {}",
+            body
+        );
+        serde_json::from_str(&body).context("malformed repos reply")
+    }
+
+    /// `GET /v1/metrics` — the Prometheus text (rendered verbatim by the
+    /// caller; parsed into rows for the metrics page).
+    pub async fn metrics(&self) -> anyhow::Result<String> {
+        let response = self
+            .get("/v1/metrics")
+            .send()
+            .await
+            .context("daemon unreachable")?;
+        let status = response.status();
+        anyhow::ensure!(status.is_success(), "daemon metrics returned {status}");
+        response.text().await.context("reading the metrics body")
     }
 
     fn post(&self, path: &str) -> reqwest::RequestBuilder {

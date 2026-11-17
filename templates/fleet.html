@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block title %}smith console — fleet{% endblock %}
+{% block content %}
+<nav class="crumb"><a href="/">← sessions</a></nav>
+<h1>Fleet</h1>
+{% if !daemon_reachable %}
+<p class="error">The smith serve daemon is unreachable (or a pre-M14 daemon without fleet support).</p>
+{% endif %}
+<section class="create">
+  <summary>New worker</summary>
+  <form hx-post="/fleet/workers/issue" hx-target="#issued-token" hx-swap="innerHTML">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Name <input name="name" required placeholder="gpu-box-2"></label>
+    <button type="submit">Issue enrolment token</button>
+  </form>
+  <div id="issued-token"></div>
+</section>
+{% if workers.is_empty() %}
+<p>No workers enrolled. Issue a token above, then <code>smith-worker enrol …</code>.</p>
+{% else %}
+<table>
+  <thead>
+    <tr><th>name</th><th>status</th><th>image</th><th>os</th><th>toolchains</th><th>cpus</th><th>mem</th><th>load</th><th>last seen</th><th></th></tr>
+  </thead>
+  <tbody>
+    {% for worker in workers %}
+    <tr>
+      <td><code>{{ worker.name }}</code></td>
+      <td>{{ worker.status }}</td>
+      <td>{{ worker.capability.image }}</td>
+      <td>{{ worker.capability.os }}</td>
+      <td>{{ worker.capability.toolchains.join(", ") }}</td>
+      <td>{{ worker.capability.cpus }}</td>
+      <td>{{ worker.capability.mem_mb }} MB</td>
+      <td>{{ worker.load.leases }} leases, {{ worker.load.cpu_percent }}% cpu</td>
+      <td class="created">{{ worker.last_seen_ms }} ms ago</td>
+      <td>
+        <form method="post" action="/fleet/workers/{{ worker.name }}/revoke" class="inline">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button type="submit" hx-confirm="Revoke {{ worker.name }}? Its leases are lost.">Revoke</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+<h1>Hosted repos</h1>
+{% if repos.is_empty() %}
+<p>None yet — repos are push-to-create on the first push.</p>
+{% else %}
+<ul class="repos">
+  {% for repo in repos %}<li><code>{{ repo }}</code></li>{% endfor %}
+</ul>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+<script>document.body.addEventListener('htmx:confirm', function (evt) {
+  // hx-confirm handles the prompt natively; nothing to do.
+});</script>
+{% endblock %}
