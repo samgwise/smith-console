@@ -1,6 +1,10 @@
 {% extends "base.html" %}
 {% block title %}smith console — sessions{% endblock %}
 {% block content %}
+<form method="post" action="/logout" class="logout">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit">Sign out</button>
+</form>
 <h1>Sessions</h1>
 {% if !daemon_reachable %}
 <p class="error">The smith serve daemon is unreachable. Is <code>smith serve</code> running, and is <code>--daemon-url</code>/<code>SMITH_DAEMON_URL</code> correct?</p>

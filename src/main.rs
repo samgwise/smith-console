@@ -27,6 +27,9 @@ struct Cli {
     /// The daemon's bearer token (env SMITH_DAEMON_TOKEN).
     #[arg(long)]
     daemon_token: Option<String>,
+    /// The console's operator password (env SMITH_CONSOLE_PASSWORD). Required.
+    #[arg(long)]
+    operator_password: Option<String>,
 }
 
 #[tokio::main]
@@ -53,8 +56,14 @@ async fn main() -> anyhow::Result<()> {
         &daemon_url,
         &daemon_token,
     ));
+    let operator_password = cli
+        .operator_password
+        .or_else(|| std::env::var("SMITH_CONSOLE_PASSWORD").ok())
+        .context(
+            "the console's operator password is required: pass --operator-password or set SMITH_CONSOLE_PASSWORD",
+        )?;
 
-    let app = smith_console::router(daemon);
+    let app = smith_console::router(daemon, Arc::new(operator_password));
 
     let listener = tokio::net::TcpListener::bind(&cli.bind)
         .await
